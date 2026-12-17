@@ -1,0 +1,96 @@
+Je vais te donner une méthode pour trouver ce que les chemins manquants ont en commun. C'est presque toujours ce qui mène à la cause.
+
+Je pars du principe que tes AIX utilisent du NPIV à travers les VIOS. Sur Storwize, 8 chemins correspondent généralement à 2 VIOS × 2 fabrics (A/B) × 2 nœuds (canisters). Selon l'endroit où les chemins tombent, tu sais quoi regarder :
+
+Chemins manquants	Où chercher
+Les 4 chemins d'un même VIOS	Ce VIOS ou ses cartes FC
+Les 2 chemins d'un même fscsi	Ce port FC du VIOS : jarretière, SFP ou port switch
+Le même WWPN cible manquant sur toutes les LPAR	Un port de la baie : câble, port switch ou fabric
+Les 4 chemins d'une même fabric	Le switch, un ISL ou le zoning de cette fabric
+Seulement certaines LPAR	Le zoning des WWPN virtuels NPIV ou le VSAN Cisco
+1. Côté LPAR AIX : repérer les chemins qui manquent
+sh
+# Résumé : nombre de chemins par fscsi / WWPN cible / état
+lspath -F "parent:connection:status" | awk -F: '{split($2,c,","); print $1, c[1], $3}' | sort | uniq -c
+
+# Détail par adaptateur et par port distant (PCM AIX)
+lsmpio -ar
+lsmpio -q -l hdisk0
+
+# État des adaptateurs et paramètres FC
+lsdev -Cc adapter | grep fcs
+lsattr -El fscsi0 -a dyntrk -a fc_err_recov
+
+L'état des chemins t'oriente :
+
+Missing : le chemin n'a pas été vu au dernier cfgmgr. Le lien n'est pas revenu, ou personne n'a relancé la découverte.
+Failed : le chemin a eu des erreurs d'I/O.
+Defined : le chemin n'est pas configuré.
+
+Point important après un déménagement : dyntrk. Si une baie ou un VIOS a été branché sur un autre port ou un autre switch, son FC ID (N_Port ID) change. Avec dyntrk=no, AIX garde l'ancien identifiant et le chemin reste mort même si le câblage est bon. La bonne config est dyntrk=yes et fc_err_recov=fast_fail.
+
+2. Côté VIOS (en padmin)
+sh
+lsmap -all -npiv        # Status: LOGGED_IN / NOT_LOGGED_IN, port physique (FC name), client
+lsnports                # fabric=1 → le port physique voit un switch qui accepte le NPIV
+fcstat fcs0 | egrep -i "speed|link|error"   # répéter pour chaque fcs
+
+Un NOT_LOGGED_IN ou un fabric=0 pointe vers le port physique du VIOS, sa jarretière ou le port switch en face.
+
+3. Côté switches SAN
+
+Cisco MDS
+
+show interface brief                  # état, mode (F), VSAN, vitesse de chaque port
+show flogi database                   # WWPN réellement connectés et sur quel port
+show zoneset active vsan <N>          # un "*" devant un membre = il est connecté
+show interface fcX/Y transceiver details   # puissance optique Rx/Tx
+show interface fcX/Y counters         # CRC, erreurs
+
+Pièges classiques sur Cisco :
+
+L'appartenance au VSAN est définie par port. Si une fibre a été rebranchée sur un autre port, ce port est peut-être dans le VSAN 1. Dans ce cas, la connexion se fait (flogi) mais tout est hors zoning.
+Le nouveau port est peut-être en shutdown.
+Le port peut apparaître isolated ou errDisabled.
+
+Brocade
+
+switchshow          # Online / No_Light / No_Sync / Disabled, F-Port + "x NPIV public"
+nsshow              # WWPN connectés
+cfgactvshow         # zoning actif : des membres "domaine,port" = zoning par port !
+porterrshow         # CRC, enc_out… → fibre sale ou abîmée
+sfpshow <port>      # niveaux optiques
+portcfgshow <port>  # NPIV activé ? vitesse forcée ?
+
+Piège classique sur Brocade : un zoning par port (1,12 au lieu d'un WWPN). Il casse dès qu'un câble change de port.
+
+Sur les deux : vérifie les ISL. Si une interconnexion a été mal rebranchée, tu peux avoir deux fabrics fusionnées par erreur (A et B reliées), ou une fabric segmentée à cause d'un conflit de zoning (islshow / fabricshow sur Brocade, show topology sur Cisco).
+
+4. Côté Storwize (CLI)
+lsportfc                          # état de chaque port + fabric_WWN
+lshost <nom_host>                 # état de chaque WWPN : active / inactive / offline
+lsfabric -delim : -host <nom_host>  # quel port de quel nœud voit quel WWPN de l'host
+fabric_WWN dans lsportfc est très utile : il te dit sur quelle fabric chaque port de la baie a atterri. Si deux ports « fabric A » remontent avec le même WWN que la fabric B, les jarretières ont été croisées.
+Dans lshost, offline veut dire que le WWPN n'est pas connecté. inactive est normal tant qu'il n'y a pas d'I/O.
+lsfabric doit te donner 8 lignes par LPAR. Celles qui manquent te désignent directement le port de nœud concerné.
+5. Causes typiques après un déménagement de salle
+Jarretières inversées entre fabric A et B, ou branchées sur un autre port.
+Nouveau port switch pas dans le bon VSAN (Cisco), désactivé, ou NPIV non activé (Brocade).
+Zoning par port (domaine,port) qui ne correspond plus au câblage.
+Fibre sale ou abîmée, SFP mal enfoncé : erreurs CRC, puissance Rx faible. Un nettoyage des connecteurs règle souvent le problème.
+dyntrk=no sur les AIX : le câblage est bon mais les chemins ne reviennent pas.
+6. Remettre les chemins en service (une fois la cause corrigée)
+sh
+cfgmgr -l fscsi0              # relance la découverte sur l'adaptateur concerné
+lspath -l hdisk0              # vérifier
+chpath -l hdisk0 -p fscsi0 -s enable   # si un chemin est resté désactivé
+
+Ne fais pas de rmpath -d avant d'avoir compris la cause. Pour dyntrk, chdev -l fscsi0 -a dyntrk=yes -a fc_err_recov=fast_fail -P ne s'applique qu'au prochain reboot, donc à prévoir dans une fenêtre de maintenance.
+
+Si tu me colles les sorties de lspath (avec la commande résumé du point 1) d'une ou deux LPAR touchées et lsmap -all -npiv des VIOS, je peux te dire de quel côté chercher. Ajoute show flogi database / switchshow et lsportfc si tu les as. Pense à masquer les noms sensibles.
+
+Est-ce que tes AIX sont bien en NPIV, ou en vSCSI (les 8 chemins sont alors vus sur les VIOS, et la LPAR n'en voit que 2) ?
+
+Mémoire mise à jour. Voir la mémoire
+
+
